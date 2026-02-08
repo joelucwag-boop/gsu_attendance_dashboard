@@ -17,13 +17,34 @@ import os
 import pickle
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, Any
-
-import pytz
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
+
+# Pre-load common timezones at module import to avoid lazy-loading issues with gunicorn
+_TIMEZONE_CACHE: Dict[str, ZoneInfo] = {}
+
+
+def _get_timezone_safe(tz_name: str) -> ZoneInfo:
+    """Get timezone with caching to avoid repeated lookups."""
+    if tz_name not in _TIMEZONE_CACHE:
+        try:
+            _TIMEZONE_CACHE[tz_name] = ZoneInfo(tz_name)
+        except Exception:
+            log.warning("Invalid timezone '%s'; defaulting to UTC", tz_name)
+            _TIMEZONE_CACHE[tz_name] = ZoneInfo("UTC")
+    return _TIMEZONE_CACHE[tz_name]
+
+
+# Pre-load America/Chicago at import time
+try:
+    _TIMEZONE_CACHE["America/Chicago"] = ZoneInfo("America/Chicago")
+    _TIMEZONE_CACHE["UTC"] = ZoneInfo("UTC")
+except Exception:
+    pass
 
 # ---------------------------------------------------------------------------
 # Paths / registry
@@ -45,40 +66,48 @@ def _cache_path(app, name: str) -> str:
     return os.path.join(cache_dir, CACHE_FILES[name])
 
 
-def _get_timezone(app):
+def _get_timezone(app) -> ZoneInfo:
+    """Get configured timezone, defaulting to America/Chicago."""
     tz_name = app.config.get("TZ", "America/Chicago")
-    try:
-        return pytz.timezone(tz_name)
-    except Exception:
-        log.warning("Invalid timezone '%s'; defaulting to UTC", tz_name)
-        return pytz.UTC
+    return _get_timezone_safe(tz_name)
 
 
 def _now_tz(app) -> datetime:
+    """Get current time in configured timezone."""
     tz = _get_timezone(app)
     return datetime.now(tz)
 
 
+def _now_tz_simple() -> datetime:
+    """Get current time in UTC for cases where app context is unavailable."""
+    return datetime.now(timezone.utc)
+
+
 def _should_refresh(app, cache_name: str) -> bool:
+    """Check if a cache file needs refreshing based on configured schedule."""
     path = _cache_path(app, cache_name)
     if not os.path.exists(path):
         return True
 
-    tz = _get_timezone(app)
     try:
+        tz = _get_timezone(app)
         mtime = datetime.fromtimestamp(os.path.getmtime(path), tz)
     except Exception:
         log.exception("Failed to interpret mtime for cache '%s'", cache_name)
         return True
 
-    now = _now_tz(app)
-    refresh_hour = app.config.get("CACHE_REFRESH_HOUR", 5)
-    refresh_minute = app.config.get("CACHE_REFRESH_MINUTE", 0)
-    last_refresh = now.replace(hour=refresh_hour, minute=refresh_minute, second=0, microsecond=0)
-    if now < last_refresh:
-        last_refresh -= timedelta(days=1)
+    try:
+        now = _now_tz(app)
+        refresh_hour = int(app.config.get("CACHE_REFRESH_HOUR", 5))
+        refresh_minute = int(app.config.get("CACHE_REFRESH_MINUTE", 0))
+        last_refresh = now.replace(hour=refresh_hour, minute=refresh_minute, second=0, microsecond=0)
+        if now < last_refresh:
+            last_refresh -= timedelta(days=1)
 
-    return mtime < last_refresh
+        return mtime < last_refresh
+    except Exception:
+        log.exception("Error checking refresh schedule for cache '%s'", cache_name)
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +136,7 @@ def _load_availability(app) -> Dict[str, Any]:
     url = app.config.get("AVAILABILITY_CSV_URL", "")
     if not url:
         log.info("Availability CSV URL not configured; returning empty dataset.")
-        return {"generated_at": _now_tz(app).isoformat(), "entries": [], "index": {}}
+        return {"generated_at": _now_tz(app).isoformat(), "entries": [], "index": {}, "by_name": {}}
 
     return build_availability_cache(
         csv_url=url,
@@ -144,7 +173,6 @@ CACHE_LOADERS: Dict[str, Callable] = {
 
 def refresh_cache(app, cache_name: str = "attendance") -> bool:
     """Force refresh for a specific cache file."""
-
     if cache_name not in CACHE_LOADERS:
         raise KeyError(f"Unknown cache: {cache_name}")
 
@@ -163,40 +191,38 @@ def refresh_cache(app, cache_name: str = "attendance") -> bool:
 
 
 def get_cached_data(app, cache_name: str = "attendance") -> Dict[str, Any]:
+    """Get cached data, refreshing if stale or missing."""
     if cache_name not in CACHE_LOADERS:
         raise KeyError(f"Unknown cache: {cache_name}")
 
-    if _should_refresh(app, cache_name):
-        app.logger.debug("Cache '%s' is stale; refreshing.", cache_name)
-        if not refresh_cache(app, cache_name):
-            app.logger.error(
-                "Cache '%s' refresh failed; returning empty dataset.", cache_name
-            )
-            return {}
-
+    # First try to read existing cache
     path = _cache_path(app, cache_name)
     try:
-        with open(path, "rb") as fh:
-            return pickle.load(fh)
-    except FileNotFoundError:
-        app.logger.warning("Cache %s missing on disk; regenerating.", cache_name)
-        if not refresh_cache(app, cache_name):
-            app.logger.error(
-                "Cache '%s' could not be created; returning empty dataset.", cache_name
-            )
-            return {}
+        if os.path.exists(path):
+            with open(path, "rb") as fh:
+                data = pickle.load(fh)
+
+            # Check if refresh is needed in background
+            if _should_refresh(app, cache_name):
+                app.logger.debug("Cache '%s' is stale; refreshing.", cache_name)
+                refresh_cache(app, cache_name)
+
+            return data
+    except Exception:
+        app.logger.exception("Error reading cache %s", cache_name)
+
+    # No valid cache exists, must refresh
+    app.logger.info("Cache '%s' not available; creating.", cache_name)
+    if refresh_cache(app, cache_name):
         try:
             with open(path, "rb") as fh:
                 return pickle.load(fh)
-        except FileNotFoundError:
-            app.logger.error(
-                "Cache '%s' still missing after refresh; returning empty dataset.",
-                cache_name,
-            )
-            return {}
-    except Exception:
-        app.logger.exception("Error reading cache %s; returning empty dict", cache_name)
-        return {}
+        except Exception:
+            app.logger.exception("Failed to read newly created cache %s", cache_name)
+
+    # Return empty dataset as fallback
+    app.logger.error("Cache '%s' unavailable; returning empty dataset.", cache_name)
+    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -205,36 +231,46 @@ def get_cached_data(app, cache_name: str = "attendance") -> Dict[str, Any]:
 
 
 def _scheduler_loop(app):
-    tz = _get_timezone(app)
+    """Background thread that refreshes caches on schedule."""
+    try:
+        tz = _get_timezone(app)
+    except Exception:
+        tz = ZoneInfo("UTC")
+
     while True:
-        now = datetime.now(tz)
-        refresh_time = now.replace(
-            hour=app.config.get("CACHE_REFRESH_HOUR", 5),
-            minute=app.config.get("CACHE_REFRESH_MINUTE", 0),
-            second=0,
-            microsecond=0,
-        )
-        if now >= refresh_time:
-            refresh_time += timedelta(days=1)
+        try:
+            now = datetime.now(tz)
+            refresh_time = now.replace(
+                hour=int(app.config.get("CACHE_REFRESH_HOUR", 5)),
+                minute=int(app.config.get("CACHE_REFRESH_MINUTE", 0)),
+                second=0,
+                microsecond=0,
+            )
+            if now >= refresh_time:
+                refresh_time += timedelta(days=1)
 
-        sleep_seconds = max(1, int((refresh_time - now).total_seconds()))
-        app.logger.debug(
-            "Next cache refresh scheduled for %s (in %.2f hours)",
-            refresh_time.isoformat(),
-            sleep_seconds / 3600,
-        )
+            sleep_seconds = max(1, int((refresh_time - now).total_seconds()))
+            app.logger.debug(
+                "Next cache refresh scheduled for %s (in %.2f hours)",
+                refresh_time.isoformat(),
+                sleep_seconds / 3600,
+            )
 
-        time.sleep(sleep_seconds)
+            time.sleep(sleep_seconds)
 
-        for cache_name in CACHE_LOADERS:
-            try:
-                app.logger.info("Running scheduled refresh for %s", cache_name)
-                refresh_cache(app, cache_name)
-            except Exception:
-                app.logger.exception("Scheduled cache refresh failed for %s", cache_name)
+            for cache_name in CACHE_LOADERS:
+                try:
+                    app.logger.info("Running scheduled refresh for %s", cache_name)
+                    refresh_cache(app, cache_name)
+                except Exception:
+                    app.logger.exception("Scheduled cache refresh failed for %s", cache_name)
+        except Exception:
+            log.exception("Error in scheduler loop; sleeping 60s before retry")
+            time.sleep(60)
 
 
 def init_cache_scheduler(app):
+    """Start the background cache refresh scheduler."""
     thread = threading.Thread(target=_scheduler_loop, args=(app,), daemon=True)
     thread.start()
     app.logger.info("Cache scheduler started (daily refresh).")

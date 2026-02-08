@@ -6,7 +6,7 @@ import logging
 import os
 import pkgutil
 
-from flask import Blueprint, Flask, redirect, url_for
+from flask import Blueprint, Flask, redirect, send_from_directory, url_for
 
 from .config import Config
 from .utils.logger import init_logging
@@ -43,6 +43,17 @@ def create_app() -> Flask:
     def healthz():
         """Lightweight liveness probe for Render."""
         return "ok", 200
+
+    @app.get("/favicon.ico")
+    def favicon():
+        """Serve favicon or return empty response to prevent 404 spam."""
+        try:
+            return send_from_directory(
+                app.static_folder, "favicon.ico", mimetype="image/vnd.microsoft.icon"
+            )
+        except Exception:
+            # Return empty response with 204 No Content to suppress browser requests
+            return "", 204
 
     # Blueprint auto-discovery ---------------------------------------------
     def register_all_blueprints() -> None:

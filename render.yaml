@@ -3,11 +3,11 @@ services:
     name: gsu-attendance-dashboard
     env: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn wsgi:app --bind 0.0.0.0:$PORT
+    startCommand: gunicorn wsgi:app --bind 0.0.0.0:$PORT --timeout 120 --workers 2 --threads 4 --preload
     envVars:
       - key: FLASK_ENV
         value: production
       - key: LOG_LEVEL
-        value: DEBUG
+        value: INFO
       - key: TZ
         value: America/Chicago
